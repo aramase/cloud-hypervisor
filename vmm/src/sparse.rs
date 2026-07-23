@@ -149,6 +149,99 @@ pub fn copy_region(
     Ok(())
 }
 
+/// Return a per-page (`page_size` bytes) residency bitmap (bit 0 set = resident) for
+/// the live host mapping `[host, host + len)` via `mincore(2)`, or `None` if `mincore`
+/// fails. `page_size` must be the system page size (`sysconf(_SC_PAGESIZE)`), which is
+/// the granularity `mincore` reports at. Only valid while the mapping is live.
+///
+/// This is how the snapshot writer sparsifies hugetlbfs-backed regions, where
+/// `SEEK_HOLE` cannot distinguish faulted from un-faulted pages: residency is the
+/// same signal the memfd path gets for free from `SEEK_HOLE`, so both backings
+/// snapshot identically (a hole means an un-faulted page). A content scan would
+/// instead treat a page the guest faulted and zeroed like an un-faulted one.
+///
+/// This relies on "resident" implying "has data", which holds for hugetlbfs: its
+/// pages are pinned and never reclaimed. It would not be correct for a hypothetical
+/// swappable, `SEEK_HOLE`-less file backing, where a swapped-out dirty page would be
+/// mis-holed; the caller only takes this path for hugetlbfs-backed regions.
+///
+/// # Safety
+/// `host` must point to `len` bytes of a currently valid mapping.
+pub unsafe fn residency_bitmap(host: *const u8, len: u64, page_size: u64) -> Option<Vec<u8>> {
+    let pages = len.div_ceil(page_size) as usize;
+    let mut vec = vec![0u8; pages];
+    // SAFETY: `host`/`len` describe a live mapping (caller invariant) and `vec`
+    // holds one byte per page of that range.
+    let ret = unsafe { libc::mincore(host as *mut libc::c_void, len as usize, vec.as_mut_ptr()) };
+    if ret == 0 { Some(vec) } else { None }
+}
+
+/// Copy `[src_offset, src_offset+len)` of `src` to `dst` at `dst_offset`, writing
+/// only the pages marked resident in `resident` (bit 0 set) and leaving the rest as
+/// holes. `resident` is indexed by `page_size`-byte page from the start of the range,
+/// as produced by [`residency_bitmap`] with the same `page_size` (the system page
+/// size, `sysconf(_SC_PAGESIZE)`). `dst` must already be sized.
+///
+/// This is the counterpart to [`write_region_sparse`] for hugetlbfs-backed regions,
+/// where `SEEK_HOLE` is unavailable: `mincore` residency identifies the faulted
+/// pages instead. A hole reads back as zero, identical to an un-faulted guest page,
+/// so the result is byte-correct. An out-of-range page index is treated as resident
+/// so guest data is never silently dropped; the worst case is a denser snapshot.
+pub fn write_region_residency(
+    src: &File,
+    src_offset: u64,
+    dst: &File,
+    dst_offset: u64,
+    len: u64,
+    resident: &[u8],
+    page_size: u64,
+) -> io::Result<()> {
+    const CHUNK: usize = 1 << 20;
+    let mut buf = vec![0u8; CHUNK];
+    let is_resident = |page: u64| resident.get(page as usize).copied().unwrap_or(1) & 1 == 1;
+
+    let mut off = 0u64;
+    while off < len {
+        if !is_resident(off / page_size) {
+            off += page_size;
+            continue;
+        }
+        // Coalesce a run of resident pages to minimise read/write syscalls.
+        let mut run_end = off;
+        while run_end < len && is_resident(run_end / page_size) {
+            run_end += page_size;
+        }
+        let run_end = run_end.min(len);
+
+        let mut p = off;
+        while p < run_end {
+            let this = ((run_end - p) as usize).min(CHUNK);
+            let read = src.read_at(&mut buf[..this], src_offset + p)?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "read_at returned 0 inside resident run",
+                ));
+            }
+            let mut wrote_total = 0;
+            while wrote_total < read {
+                let n =
+                    dst.write_at(&buf[wrote_total..read], dst_offset + p + wrote_total as u64)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write_at returned 0",
+                    ));
+                }
+                wrote_total += n;
+            }
+            p += read as u64;
+        }
+        off = run_end;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod unit_tests {
     use std::io::Write;
@@ -156,7 +249,7 @@ mod unit_tests {
     use std::os::unix::fs::FileExt;
     use std::{fs, io};
 
-    use super::{next_data_extent, write_region_sparse};
+    use super::{next_data_extent, write_region_residency, write_region_sparse};
 
     fn make_memfd(size: u64) -> fs::File {
         // SAFETY: memfd_create is a self-contained syscall; we own the
@@ -228,6 +321,59 @@ mod unit_tests {
         if cursor < total {
             punch_hole(f, cursor, total - cursor);
         }
+    }
+
+    // Verify write_region_residency writes exactly the resident pages and holes the
+    // rest, at an arbitrary page size. mincore reports residency at the system page
+    // size, which is not always 4 KiB (e.g. aarch64 16K/64K), so the writer must
+    // stride at page_size rather than a hardcoded 4 KiB.
+    fn residency_case(ps: usize) {
+        // src: 16 pages of 0x42.
+        let mut tmp_src = tempfile::NamedTempFile::new().unwrap();
+        tmp_src.write_all(&vec![0x42u8; ps * 16]).unwrap();
+        let src = tmp_src.reopen().unwrap();
+
+        // dst pre-filled with a sentinel so we can see exactly what was written;
+        // non-resident pages must remain the sentinel (left as holes).
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let dst = tmp.reopen().unwrap();
+        dst.write_all_at(&vec![0xFE; ps * 16], 0).unwrap();
+
+        // Pages 2, 3 and 10 resident (as two runs); the rest not.
+        let mut resident = vec![0u8; 16];
+        for &p in &[2usize, 3, 10] {
+            resident[p] = 1;
+        }
+        write_region_residency(&src, 0, &dst, 0, (ps * 16) as u64, &resident, ps as u64).unwrap();
+
+        let buf = fs::read(tmp.path()).unwrap();
+        for page in 0..16usize {
+            let s = &buf[page * ps..(page + 1) * ps];
+            if [2, 3, 10].contains(&page) {
+                assert!(
+                    s.iter().all(|&b| b == 0x42),
+                    "ps={ps} page {page} should be resident data"
+                );
+            } else {
+                assert!(
+                    s.iter().all(|&b| b == 0xFE),
+                    "ps={ps} page {page} should be left a hole"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn residency_writes_only_resident_pages() {
+        residency_case(4096);
+    }
+
+    // Regression for mincore reporting at a >4 KiB system page size (aarch64 16K/64K):
+    // a writer that strides at a hardcoded 4 KiB mis-indexes the bitmap and drops
+    // resident data. Exercises the page_size parameter with a 16 KiB page.
+    #[test]
+    fn residency_honors_non_4k_page_size() {
+        residency_case(16384);
     }
 
     #[test]

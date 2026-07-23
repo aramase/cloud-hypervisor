@@ -57,7 +57,9 @@ use crate::coredump::{
 };
 use crate::migration::transport::SocketStream;
 use crate::migration::url_to_path;
-use crate::sparse::{next_data_extent, write_region_sparse};
+use crate::sparse::{
+    next_data_extent, residency_bitmap, write_region_residency, write_region_sparse,
+};
 use crate::uffd::{
     self, FaultResolution, FileUffdMemorySource, SocketUffdMemorySource, UffdMemorySource,
     UffdRange,
@@ -469,6 +471,22 @@ fn statfs_get_bsize(path: &str) -> Result<u64, Error> {
     // `as u64`.
     let bsize = unsafe { (*buf.as_ptr()).f_bsize } as _;
     Ok(bsize)
+}
+
+/// Returns `true` if `file` is backed by hugetlbfs. The residency snapshot path (see
+/// `write_region_residency`) relies on "resident implies has data", which holds for
+/// hugetlbfs because its pages are pinned and never reclaimed. Gating on it keeps a
+/// future `SEEK_HOLE`-less but reclaimable backing wired into that branch from silently
+/// mis-holing a swapped-out dirty page.
+fn is_hugetlbfs(file: &File) -> bool {
+    let mut buf = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: FFI call with a valid fd and buffer.
+    let ret = unsafe { libc::fstatfs(file.as_raw_fd(), buf.as_mut_ptr()) };
+    // SAFETY: `buf` is initialized once `fstatfs` returns success.
+    // `f_type` is i64 (glibc __fsword_t) but u64 on musl, so cast the constant with
+    // `as _` rather than the field (mirrors statfs_get_bsize): an explicit `f_type as
+    // u64` is flagged unnecessary by clippy on musl, which CI denies.
+    ret == 0 && unsafe { (*buf.as_ptr()).f_type } == libc::HUGETLBFS_MAGIC as _
 }
 
 fn memory_zone_get_align_size(zone: &MemoryZoneConfig) -> Result<u64, Error> {
@@ -3313,11 +3331,11 @@ impl Transportable for MemoryManager {
                 && let Some(file_offset) = region.file_offset()
             {
                 let region_base = region.start_addr().raw_value();
-                let in_fd_off = file_offset.start()
-                    + range
-                        .gpa
-                        .checked_sub(region_base)
-                        .expect("range outside its region");
+                let range_off_in_region = range
+                    .gpa
+                    .checked_sub(region_base)
+                    .expect("range outside its region");
+                let in_fd_off = file_offset.start() + range_off_in_region;
                 wrote_sparse = write_region_sparse(
                     file_offset.file(),
                     in_fd_off,
@@ -3327,6 +3345,38 @@ impl Transportable for MemoryManager {
                 )
                 .context("Error writing sparse memory snapshot region")
                 .map_err(MigratableError::MigrateSend)?;
+
+                // hugetlbfs has no SEEK_HOLE, so write_region_sparse fell back
+                // (Ok(false)). For hugetlbfs specifically (pinned pages), use mincore
+                // residency on the live mapping to still write only the faulted pages,
+                // keeping the snapshot sparse and byte-identical to what the memfd path
+                // produces via SEEK_HOLE. Any other SEEK_HOLE-less backing, where a page
+                // can be non-resident yet dirty, takes the dense fallback instead.
+                if !wrote_sparse && is_hugetlbfs(file_offset.file()) {
+                    // mincore reports residency at the system page size; residency and
+                    // the writer stride must both use it (not a hardcoded 4 KiB), or
+                    // pages are mis-indexed on >4 KiB-page hosts (e.g. aarch64 64K).
+                    // SAFETY: FFI call, trivially safe.
+                    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 };
+                    // SAFETY: the region mapping is live for the snapshot write.
+                    let host = unsafe { region.as_ptr().add(range_off_in_region as usize) };
+                    if let Some(resident) =
+                        unsafe { residency_bitmap(host, range.length, page_size) }
+                    {
+                        write_region_residency(
+                            file_offset.file(),
+                            in_fd_off,
+                            &memory_file,
+                            file_cursor,
+                            range.length,
+                            &resident,
+                            page_size,
+                        )
+                        .context("Error writing residency memory snapshot region")
+                        .map_err(MigratableError::MigrateSend)?;
+                        wrote_sparse = true;
+                    }
+                }
             }
 
             if !wrote_sparse {
